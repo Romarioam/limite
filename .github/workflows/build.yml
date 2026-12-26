@@ -1,0 +1,226 @@
+name: Gerar APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Criar projeto
+        run: |
+          mkdir -p app/src/main/java/app/limite app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'app.limite'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.limite'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="Limite" android:theme="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Vigia" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/vigia"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/vigia.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"/>
+          EOF
+
+          cat > app/src/main/java/app/limite/Main.java <<'EOF'
+          package app.limite;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.widget.*;
+          import java.time.LocalDate;
+          import java.util.*;
+
+          public class Main extends Activity {
+              SharedPreferences p;
+              ListView lista;
+              final List<String[]> apps = new ArrayList<>();
+
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  p = getSharedPreferences("d", 0);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  Button bt = new Button(this);
+                  bt.setText("Ativar o vigia (Acessibilidade)");
+                  bt.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  lista = new ListView(this);
+                  l.addView(bt);
+                  l.addView(lista);
+                  setContentView(l);
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo r : getPackageManager().queryIntentActivities(i, 0)) {
+                      String pkg = r.activityInfo.packageName;
+                      if (!pkg.equals(getPackageName()) && !pkg.equals("com.android.settings"))
+                          apps.add(new String[]{r.loadLabel(getPackageManager()).toString(), pkg});
+                  }
+                  apps.sort((x, y) -> x[0].compareToIgnoreCase(y[0]));
+                  lista.setOnItemClickListener((a, v, pos, id) -> editar(apps.get(pos)));
+              }
+
+              protected void onResume() { super.onResume(); mostrar(); }
+
+              int usado(String pkg) { return p.getInt("u:" + LocalDate.now() + ":" + pkg, 0); }
+
+              void mostrar() {
+                  List<String> t = new ArrayList<>();
+                  for (String[] a : apps) {
+                      int min = p.getInt("l:" + a[1], 0);
+                      t.add(min == 0 ? a[0] : "⏱ " + a[0] + ": " + min + " min (usado " + usado(a[1]) / 60 + ")");
+                  }
+                  int pos = lista.getFirstVisiblePosition();
+                  lista.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, t));
+                  lista.setSelection(pos);
+              }
+
+              void editar(String[] a) {
+                  int min = p.getInt("l:" + a[1], 0);
+                  if (min > 0 && usado(a[1]) >= min * 60) {
+                      Toast.makeText(this, "Esgotado. Só dá para mudar amanhã.", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  EditText e = new EditText(this);
+                  e.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  e.setHint("Minutos por dia (0 = sem limite)");
+                  new AlertDialog.Builder(this).setTitle(a[0]).setView(e)
+                      .setPositiveButton("Salvar", (d, w) -> {
+                          String s = e.getText().toString();
+                          if (s.isEmpty() || s.length() > 4) return;
+                          p.edit().putInt("l:" + a[1], Integer.parseInt(s)).apply();
+                          mostrar();
+                      }).show();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/app/limite/Vigia.java <<'EOF'
+          package app.limite;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.SharedPreferences;
+          import android.graphics.PixelFormat;
+          import android.os.*;
+          import android.view.*;
+          import android.view.accessibility.*;
+          import android.widget.*;
+          import java.time.LocalDate;
+
+          public class Vigia extends AccessibilityService {
+              final Handler h = new Handler(Looper.getMainLooper());
+              View bloqueio;
+
+              final Runnable tique = new Runnable() {
+                  public void run() {
+                      h.postDelayed(this, 1000);
+                      if (!getSystemService(PowerManager.class).isInteractive()) return;
+                      AccessibilityNodeInfo n = getRootInActiveWindow();
+                      if (n == null || n.getPackageName() == null) return;
+                      String pkg = n.getPackageName().toString();
+                      SharedPreferences p = getSharedPreferences("d", 0);
+                      int limite = p.getInt("l:" + pkg, 0) * 60;
+                      if (limite == 0) { liberar(); return; }
+                      String chave = "u:" + LocalDate.now() + ":" + pkg;
+                      int usado = p.getInt(chave, 0);
+                      if (usado >= limite) { bloquear(); return; }
+                      liberar();
+                      p.edit().putInt(chave, ++usado).apply();
+                      int resta = limite - usado;
+                      if (resta > 0 && resta % 600 == 0) avisar("Faltam " + resta / 60 + " min");
+                  }
+              };
+
+              TextView texto(String s, int cor) {
+                  TextView t = new TextView(Vigia.this);
+                  t.setText(s);
+                  t.setTextSize(24);
+                  t.setTextColor(0xFFFFFFFF);
+                  t.setBackgroundColor(cor);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(48, 32, 48, 32);
+                  return t;
+              }
+
+              WindowManager.LayoutParams params(int tam, int flags) {
+                  return new WindowManager.LayoutParams(tam, tam,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | flags, PixelFormat.TRANSLUCENT);
+              }
+
+              void avisar(String s) {
+                  WindowManager w = getSystemService(WindowManager.class);
+                  View v = texto(s, 0xDD000000);
+                  w.addView(v, params(-2, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE));
+                  h.postDelayed(() -> w.removeView(v), 4000);
+              }
+
+              void bloquear() {
+                  if (bloqueio != null) return;
+                  bloqueio = texto("Tempo esgotado.\nVolte amanhã.\n\nToque para sair.", 0xFF111111);
+                  bloqueio.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_HOME));
+                  getSystemService(WindowManager.class).addView(bloqueio, params(-1, 0));
+              }
+
+              void liberar() {
+                  if (bloqueio == null) return;
+                  getSystemService(WindowManager.class).removeView(bloqueio);
+                  bloqueio = null;
+              }
+
+              protected void onServiceConnected() { h.removeCallbacks(tique); h.post(tique); }
+              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onInterrupt() {}
+              public void onDestroy() { h.removeCallbacksAndMessages(null); super.onDestroy(); }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limite-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

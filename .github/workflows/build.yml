@@ -58,6 +58,10 @@ jobs:
                 <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
                 <meta-data android:name="android.accessibilityservice" android:resource="@xml/vigia"/>
               </service>
+              <service android:name=".Notas" android:exported="true"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+              </service>
             </application>
           </manifest>
           EOF
@@ -115,6 +119,35 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/app/limite/Notas.java <<'EOF'
+          package app.limite;
+          import android.service.notification.*;
+          import java.time.*;
+
+          public class Notas extends NotificationListenerService {
+              static Notas ativo;
+
+              public void onListenerConnected() { ativo = this; limpar(null); }
+              public void onListenerDisconnected() { ativo = null; }
+              public void onNotificationPosted(StatusBarNotification n) { adiar(n); }
+
+              void limpar(String pkg) {
+                  StatusBarNotification[] todas = getActiveNotifications();
+                  if (todas == null) return;
+                  for (StatusBarNotification n : todas)
+                      if (pkg == null || pkg.equals(n.getPackageName())) adiar(n);
+              }
+
+              void adiar(StatusBarNotification n) {
+                  String pkg = n.getPackageName();
+                  int limite = getSharedPreferences("d", 0).getInt("l:" + pkg, 0) * 60;
+                  if (limite == 0 || Uso.de(this, pkg).segundos < limite) return;
+                  long amanha = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                  snoozeNotification(n.getKey(), amanha - System.currentTimeMillis());
+              }
+          }
+          EOF
+
           cat > app/src/main/java/app/limite/Main.java <<'EOF'
           package app.limite;
           import android.app.*;
@@ -155,6 +188,7 @@ jobs:
                   l.addView(topo);
                   botao(l, "1. Permitir acesso ao uso", Settings.ACTION_USAGE_ACCESS_SETTINGS);
                   botao(l, "2. Ativar o vigia", Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                  botao(l, "3. Silenciar apps esgotados", Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
                   lista = new ListView(this);
                   lista.setDivider(null);
                   lista.setDividerHeight(dp(8));
@@ -239,14 +273,27 @@ jobs:
                       Toast.makeText(this, "Esgotado. Só dá para mudar amanhã.", Toast.LENGTH_LONG).show();
                       return;
                   }
+                  EditText r = new EditText(this);
+                  r.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                  r.setHint("Lembrar a cada X min (vazio = automático)");
+                  float atual = p.getFloat("a:" + a[1], 0);
+                  if (atual > 0) r.setText(String.valueOf(atual));
                   EditText e = new EditText(this);
+                  if (min > 0) e.setText(String.valueOf(min));
+                  LinearLayout campos = new LinearLayout(this);
+                  campos.setOrientation(LinearLayout.VERTICAL);
+                  campos.setPadding(dp(16), 0, dp(16), 0);
+                  campos.addView(e);
+                  campos.addView(r);
                   e.setInputType(InputType.TYPE_CLASS_NUMBER);
                   e.setHint("Minutos por dia (0 = sem limite)");
-                  new AlertDialog.Builder(this).setTitle(a[0]).setView(e)
+                  new AlertDialog.Builder(this).setTitle(a[0]).setView(campos)
                       .setPositiveButton("Salvar", (d, w) -> {
                           String s = e.getText().toString();
                           if (s.isEmpty() || s.length() > 4) return;
-                          p.edit().putInt("l:" + a[1], Integer.parseInt(s)).apply();
+                          float cada = 0;
+                          try { cada = Float.parseFloat(r.getText().toString().replace(',', '.')); } catch (Exception x) {}
+                          p.edit().putInt("l:" + a[1], Integer.parseInt(s)).putFloat("a:" + a[1], cada).apply();
                           mostrar();
                       }).show();
               }
@@ -266,13 +313,13 @@ jobs:
 
           public class Vigia extends AccessibilityService {
               final Handler h = new Handler(Looper.getMainLooper());
-              View bloqueio;
+              long ultimo;
 
               final Map<String, Integer> antes = new HashMap<>();
 
               final Runnable tique = new Runnable() {
                   public void run() {
-                      h.postDelayed(this, 2000);
+                      h.postDelayed(this, 1000);
                       if (!getSystemService(PowerManager.class).isInteractive()) return;
                       for (Map.Entry<String, ?> item : getSharedPreferences("d", 0).getAll().entrySet()) {
                           if (!item.getKey().startsWith("l:")) continue;
@@ -282,18 +329,25 @@ jobs:
                           Uso u = Uso.de(Vigia.this, pkg);
                           if (!u.aberto) continue;
                           int resta = limite - u.segundos;
-                          if (resta <= 0) { bloquear(); return; }
+                          if (resta <= 0) {
+                              performGlobalAction(GLOBAL_ACTION_HOME);
+                              if (Notas.ativo != null) Notas.ativo.limpar(pkg);
+                              long agora = SystemClock.elapsedRealtime();
+                              if (agora - ultimo > 4000) { ultimo = agora; avisar("Bloqueado até amanhã"); }
+                              return;
+                          }
                           Integer velho = antes.put(pkg, resta);
                           if (velho != null) {
-                              boolean aviso = velho > 60 && resta <= 60;
-                              if (limite <= 1200) aviso |= velho > limite / 2 && resta <= limite / 2;
-                              else aviso |= (velho - 1) / 600 > (resta - 1) / 600;
-                              if (aviso) avisar("Faltam " + (resta + 59) / 60 + " min");
+                              int passo = Math.round(getSharedPreferences("d", 0).getFloat("a:" + pkg, 0) * 60);
+                              if (passo <= 0) passo = limite <= 300 ? limite / 2 : limite <= 1800 ? limite / 3 : Math.min(limite / 6, 600);
+                              passo = Math.max(passo, 30);
+                              if ((velho - 1) / passo > (resta - 1) / passo) {
+                                  int m = (resta + 5) / 60, seg = ((resta + 5) % 60) / 10 * 10;
+                                  avisar("Faltam " + (m > 0 ? m + " min " : "") + (seg > 0 ? seg + " s" : ""));
+                              }
                           }
-                          liberar();
                           return;
                       }
-                      liberar();
                   }
               };
 
@@ -305,7 +359,8 @@ jobs:
                   t.setTextColor(0xFFFFFFFF);
                   GradientDrawable g = new GradientDrawable();
                   g.setColor(cor);
-                  if (cor != 0xFF0F1424) { g.setCornerRadius(80); g.setStroke(4, 0xFFE8955A); }
+                  g.setCornerRadius(80);
+                  g.setStroke(4, 0xFFE8955A);
                   t.setBackground(g);
                   t.setGravity(Gravity.CENTER);
                   t.setPadding(48, 32, 48, 32);
@@ -328,21 +383,8 @@ jobs:
                   h.postDelayed(() -> w.removeView(v), 4000);
               }
 
-              void bloquear() {
-                  if (bloqueio != null) return;
-                  bloqueio = texto("🌙\n\nTempo esgotado\nPor hoje é só. Volte amanhã.\n\nToque para sair", 0xFF0F1424);
-                  bloqueio.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_HOME));
-                  getSystemService(WindowManager.class).addView(bloqueio, params(-1, 0));
-              }
-
-              void liberar() {
-                  if (bloqueio == null) return;
-                  getSystemService(WindowManager.class).removeView(bloqueio);
-                  bloqueio = null;
-              }
-
               protected void onServiceConnected() { h.removeCallbacks(tique); h.post(tique); }
-              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onAccessibilityEvent(AccessibilityEvent e) { h.removeCallbacks(tique); h.postDelayed(tique, 200); }
               public void onInterrupt() {}
               public void onDestroy() { h.removeCallbacksAndMessages(null); super.onDestroy(); }
           }

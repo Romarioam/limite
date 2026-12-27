@@ -6,6 +6,7 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -40,11 +41,12 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
             <queries><intent>
               <action android:name="android.intent.action.MAIN"/>
               <category android:name="android.intent.category.LAUNCHER"/>
             </intent></queries>
-            <application android:label="Limite" android:theme="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+            <application android:label="Limite" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
               <activity android:name=".Main" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -60,6 +62,13 @@ jobs:
           </manifest>
           EOF
 
+          foto=$(ls | grep -ix 'icone.png' | tail -n 1 || true)
+          if [ -n "$foto" ]; then
+            mkdir -p app/src/main/res/drawable-nodpi
+            cp "$foto" app/src/main/res/drawable-nodpi/icone.png
+            sed -i 's|android:label="Limite"|android:label="Limite" android:icon="@drawable/icone"|' app/src/main/AndroidManifest.xml
+          fi
+
           cat > app/src/main/res/xml/vigia.xml <<'EOF'
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
@@ -67,16 +76,56 @@ jobs:
               android:canRetrieveWindowContent="true"/>
           EOF
 
+          cat > app/src/main/java/app/limite/Uso.java <<'EOF'
+          package app.limite;
+          import android.app.usage.*;
+          import android.content.Context;
+          import java.time.*;
+          import java.util.*;
+
+          class Uso {
+              boolean aberto;
+              int segundos;
+
+              static Uso de(Context c, String pkg) {
+                  long agora = System.currentTimeMillis();
+                  long inicioDia = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                  UsageEvents ev = c.getSystemService(UsageStatsManager.class).queryEvents(inicioDia - 10800000L, agora);
+                  UsageEvents.Event e = new UsageEvents.Event();
+                  Set<String> telas = new HashSet<>();
+                  long desde = 0, total = 0;
+                  while (ev.hasNextEvent()) {
+                      ev.getNextEvent(e);
+                      int t = e.getEventType();
+                      boolean antes = !telas.isEmpty();
+                      if (t == 16 || t == 26) telas.clear();
+                      else if (pkg.equals(e.getPackageName())) {
+                          if (t == 1) telas.add(String.valueOf(e.getClassName()));
+                          else if (t == 2 || t == 23) telas.remove(String.valueOf(e.getClassName()));
+                      }
+                      if (!antes && !telas.isEmpty()) desde = e.getTimeStamp();
+                      if (antes && telas.isEmpty()) total += Math.max(0, e.getTimeStamp() - Math.max(desde, inicioDia));
+                  }
+                  Uso u = new Uso();
+                  u.aberto = !telas.isEmpty();
+                  if (u.aberto) total += Math.max(0, agora - Math.max(desde, inicioDia));
+                  u.segundos = (int) (total / 1000);
+                  return u;
+              }
+          }
+          EOF
+
           cat > app/src/main/java/app/limite/Main.java <<'EOF'
           package app.limite;
           import android.app.*;
           import android.content.*;
           import android.content.pm.ResolveInfo;
+          import android.graphics.drawable.*;
+          import android.view.*;
           import android.os.Bundle;
           import android.provider.Settings;
           import android.text.InputType;
           import android.widget.*;
-          import java.time.LocalDate;
           import java.util.*;
 
           public class Main extends Activity {
@@ -87,16 +136,32 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   p = getSharedPreferences("d", 0);
+                  getWindow().setStatusBarColor(0xFF0F1424);
+                  getWindow().setNavigationBarColor(0xFF0F1424);
                   LinearLayout l = new LinearLayout(this);
                   l.setOrientation(LinearLayout.VERTICAL);
-                  Button bt = new Button(this);
-                  bt.setText("Ativar o vigia (Acessibilidade)");
-                  bt.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  l.setBackgroundColor(0xFF0F1424);
+                  l.setPadding(dp(16), dp(16), dp(16), 0);
+                  l.setFitsSystemWindows(true);
+                  LinearLayout topo = new LinearLayout(this);
+                  topo.setGravity(Gravity.CENTER_VERTICAL);
+                  topo.setPadding(0, dp(8), 0, dp(16));
+                  ImageView foto = new ImageView(this);
+                  foto.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+                  topo.addView(foto, new LinearLayout.LayoutParams(dp(56), dp(56)));
+                  TextView titulo = txt("Limite\nSeu tempo, sob controle", 20, 0xFFFFFFFF);
+                  titulo.setPadding(dp(14), 0, 0, 0);
+                  topo.addView(titulo);
+                  l.addView(topo);
+                  botao(l, "1. Permitir acesso ao uso", Settings.ACTION_USAGE_ACCESS_SETTINGS);
+                  botao(l, "2. Ativar o vigia", Settings.ACTION_ACCESSIBILITY_SETTINGS);
                   lista = new ListView(this);
-                  l.addView(bt);
+                  lista.setDivider(null);
+                  lista.setDividerHeight(dp(8));
                   l.addView(lista);
                   setContentView(l);
-                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+
+              Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
                   for (ResolveInfo r : getPackageManager().queryIntentActivities(i, 0)) {
                       String pkg = r.activityInfo.packageName;
                       if (!pkg.equals(getPackageName()) && !pkg.equals("com.android.settings"))
@@ -106,18 +171,65 @@ jobs:
                   lista.setOnItemClickListener((a, v, pos, id) -> editar(apps.get(pos)));
               }
 
+              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              TextView txt(String s, int tam, int cor) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(tam);
+                  t.setTextColor(cor);
+                  return t;
+              }
+
+              GradientDrawable fundo(int cor) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(cor);
+                  g.setCornerRadius(dp(16));
+                  return g;
+              }
+
+              void botao(LinearLayout l, String nome, String acao) {
+                  TextView b = txt(nome, 16, 0xFF0F1424);
+                  b.setGravity(Gravity.CENTER);
+                  b.setPadding(0, dp(14), 0, dp(14));
+                  b.setBackground(fundo(0xFFE8955A));
+                  b.setOnClickListener(v -> startActivity(new Intent(acao)));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.bottomMargin = dp(10);
+                  l.addView(b, lp);
+              }
+
               protected void onResume() { super.onResume(); mostrar(); }
 
-              int usado(String pkg) { return p.getInt("u:" + LocalDate.now() + ":" + pkg, 0); }
+              int usado(String pkg) { return Uso.de(this, pkg).segundos; }
 
               void mostrar() {
+                  apps.sort((x, y) -> {
+                      boolean a = p.getInt("l:" + x[1], 0) > 0, c = p.getInt("l:" + y[1], 0) > 0;
+                      return a != c ? (a ? -1 : 1) : x[0].compareToIgnoreCase(y[0]);
+                  });
                   List<String> t = new ArrayList<>();
                   for (String[] a : apps) {
                       int min = p.getInt("l:" + a[1], 0);
-                      t.add(min == 0 ? a[0] : "⏱ " + a[0] + ": " + min + " min (usado " + usado(a[1]) / 60 + ")");
+                      t.add(min == 0 ? a[0] + "\nSem limite" : a[0] + "\n⏱ " + usado(a[1]) / 60 + " de " + min + " min usados");
                   }
                   int pos = lista.getFirstVisiblePosition();
-                  lista.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, t));
+                  lista.setAdapter(new ArrayAdapter<String>(this, 0, t) {
+                      public View getView(int i, View v, ViewGroup g) {
+                          boolean ativo = p.getInt("l:" + apps.get(i)[1], 0) > 0;
+                          TextView c = txt(getItem(i), 16, 0xFFFFFFFF);
+                          c.setPadding(dp(14), dp(12), dp(14), dp(12));
+                          c.setBackground(fundo(ativo ? 0xFF2B3A67 : 0xFF1A2138));
+                          c.setGravity(Gravity.CENTER_VERTICAL);
+                          try {
+                              Drawable d = getPackageManager().getApplicationIcon(apps.get(i)[1]);
+                              d.setBounds(0, 0, dp(40), dp(40));
+                              c.setCompoundDrawables(d, null, null, null);
+                              c.setCompoundDrawablePadding(dp(14));
+                          } catch (Exception e) {}
+                          return c;
+                      }
+                  });
                   lista.setSelection(pos);
               }
 
@@ -144,44 +256,57 @@ jobs:
           cat > app/src/main/java/app/limite/Vigia.java <<'EOF'
           package app.limite;
           import android.accessibilityservice.AccessibilityService;
-          import android.content.SharedPreferences;
-          import android.graphics.PixelFormat;
+                    import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.*;
           import android.view.*;
           import android.view.accessibility.*;
           import android.widget.*;
-          import java.time.LocalDate;
+          import java.util.*;
 
           public class Vigia extends AccessibilityService {
               final Handler h = new Handler(Looper.getMainLooper());
               View bloqueio;
 
+              final Map<String, Integer> antes = new HashMap<>();
+
               final Runnable tique = new Runnable() {
                   public void run() {
-                      h.postDelayed(this, 1000);
+                      h.postDelayed(this, 2000);
                       if (!getSystemService(PowerManager.class).isInteractive()) return;
-                      AccessibilityNodeInfo n = getRootInActiveWindow();
-                      if (n == null || n.getPackageName() == null) return;
-                      String pkg = n.getPackageName().toString();
-                      SharedPreferences p = getSharedPreferences("d", 0);
-                      int limite = p.getInt("l:" + pkg, 0) * 60;
-                      if (limite == 0) { liberar(); return; }
-                      String chave = "u:" + LocalDate.now() + ":" + pkg;
-                      int usado = p.getInt(chave, 0);
-                      if (usado >= limite) { bloquear(); return; }
+                      for (Map.Entry<String, ?> item : getSharedPreferences("d", 0).getAll().entrySet()) {
+                          if (!item.getKey().startsWith("l:")) continue;
+                          int limite = (Integer) item.getValue() * 60;
+                          if (limite == 0) continue;
+                          String pkg = item.getKey().substring(2);
+                          Uso u = Uso.de(Vigia.this, pkg);
+                          if (!u.aberto) continue;
+                          int resta = limite - u.segundos;
+                          if (resta <= 0) { bloquear(); return; }
+                          Integer velho = antes.put(pkg, resta);
+                          if (velho != null) {
+                              boolean aviso = velho > 60 && resta <= 60;
+                              if (limite <= 1200) aviso |= velho > limite / 2 && resta <= limite / 2;
+                              else aviso |= (velho - 1) / 600 > (resta - 1) / 600;
+                              if (aviso) avisar("Faltam " + (resta + 59) / 60 + " min");
+                          }
+                          liberar();
+                          return;
+                      }
                       liberar();
-                      p.edit().putInt(chave, ++usado).apply();
-                      int resta = limite - usado;
-                      if (resta > 0 && resta % 600 == 0) avisar("Faltam " + resta / 60 + " min");
                   }
               };
 
               TextView texto(String s, int cor) {
                   TextView t = new TextView(Vigia.this);
                   t.setText(s);
-                  t.setTextSize(24);
+                  t.setTextSize(22);
+                  t.setLineSpacing(0, 1.3f);
                   t.setTextColor(0xFFFFFFFF);
-                  t.setBackgroundColor(cor);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(cor);
+                  if (cor != 0xFF0F1424) { g.setCornerRadius(80); g.setStroke(4, 0xFFE8955A); }
+                  t.setBackground(g);
                   t.setGravity(Gravity.CENTER);
                   t.setPadding(48, 32, 48, 32);
                   return t;
@@ -195,14 +320,17 @@ jobs:
 
               void avisar(String s) {
                   WindowManager w = getSystemService(WindowManager.class);
-                  View v = texto(s, 0xDD000000);
-                  w.addView(v, params(-2, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE));
+                  View v = texto("⏳  " + s, 0xF21A2138);
+                  WindowManager.LayoutParams lp = params(-2, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                  lp.gravity = Gravity.TOP;
+                  lp.y = 80;
+                  w.addView(v, lp);
                   h.postDelayed(() -> w.removeView(v), 4000);
               }
 
               void bloquear() {
                   if (bloqueio != null) return;
-                  bloqueio = texto("Tempo esgotado.\nVolte amanhã.\n\nToque para sair.", 0xFF111111);
+                  bloqueio = texto("🌙\n\nTempo esgotado\nPor hoje é só. Volte amanhã.\n\nToque para sair", 0xFF0F1424);
                   bloqueio.setOnClickListener(v -> performGlobalAction(GLOBAL_ACTION_HOME));
                   getSystemService(WindowManager.class).addView(bloqueio, params(-1, 0));
               }
